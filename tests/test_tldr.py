@@ -6,15 +6,18 @@ import httpx
 import pytest
 from pydantic import SecretStr, ValidationError
 from telegram import Chat, Message, MessageEntity, Update, User
+from telegram.error import BadRequest
 
 from lmbatbot import llm
 from lmbatbot.database.models import ChatMessage
+from lmbatbot.main import _set_commands
 from lmbatbot.settings import Settings, settings
 from lmbatbot.tldr import (
     MAX_REPLY_LENGTH,
     _get_messages,
     _parse_tldr_args,
     _store_message,
+    handlers,
     store_message_handler,
     tldr_command_handler,
 )
@@ -34,7 +37,7 @@ def _message(message_id: int, text: str = "hi", age: timedelta = timedelta(), ch
     return Message(
         message_id=message_id,
         date=NOW - age,
-        chat=Chat(chat_id, kwargs.pop("chat_type", "supergroup")),
+        chat=Chat(chat_id, "supergroup"),
         from_user=User(1, "Mario", is_bot=False, last_name="Rossi"),
         text=text,
         **kwargs,
@@ -113,13 +116,56 @@ class TestMessages:
         with session_factory() as s:
             assert [m.text for m in s.query(ChatMessage)] == ["kept"]
 
-    def test_filter(self):
+
+class TestHandlers:
+    @pytest.fixture(autouse=True)
+    def _allowed_chats(self, monkeypatch):
+        monkeypatch.setattr(settings, "TLDR_CHAT_IDS", [CHAT_ID])
+
+    def test_store_message(self):
         handler = store_message_handler()
         command = MessageEntity(MessageEntity.BOT_COMMAND, 0, 5)
         assert handler.check_update(Update(1, message=_message(1)))
         assert handler.check_update(Update(1, edited_message=_message(1)))
         assert not handler.check_update(Update(1, message=_message(1, "/tldr 5", entities=[command])))
-        assert not handler.check_update(Update(1, message=_message(1, chat_type="private")))
+        assert not handler.check_update(Update(1, message=_message(1, chat_id=-42)))
+
+    def test_command(self):
+        (handler,) = handlers()
+
+        def _is_handled(chat_id: int) -> bool:
+            message = _message(1, "/tldr 5", chat_id=chat_id, entities=[MessageEntity(MessageEntity.BOT_COMMAND, 0, 5)])
+            message.set_bot(MagicMock(username="lmbatbot"))
+            return bool(handler.check_update(Update(1, message=message)))
+
+        assert _is_handled(CHAT_ID)
+        assert not _is_handled(-42)
+
+
+class TestSetCommands:
+    @pytest.fixture
+    def app(self, monkeypatch):
+        monkeypatch.setattr(settings, "TLDR_CHAT_IDS", [1, 2])
+        app = MagicMock()
+        app.bot.set_my_commands = AsyncMock()
+        return app
+
+    async def test_only_shown_in_allowed_chats(self, app, monkeypatch):
+        for name, value in (("LLM_BASE_URL", "x"), ("LLM_API_KEY", SecretStr("x")), ("LLM_MODEL", "x")):
+            monkeypatch.setattr(settings, name, value)
+        # A failure in one chat must not affect the others
+        app.bot.set_my_commands.side_effect = [None, BadRequest("Chat not found"), None]
+        await _set_commands(app)
+
+        default, *scoped = app.bot.set_my_commands.await_args_list
+        assert "tldr" not in dict(default.args[0])
+        assert [call.kwargs["scope"].chat_id for call in scoped] == [1, 2]
+        assert all("tldr" in dict(call.args[0]) for call in scoped)
+
+    async def test_disabled(self, app, monkeypatch):
+        monkeypatch.setattr(settings, "LLM_MODEL", "")
+        await _set_commands(app)
+        app.bot.set_my_commands.assert_awaited_once()
 
 
 class TestCommand:
@@ -210,16 +256,23 @@ class TestLLM:
 class TestSettings:
     @pytest.fixture(autouse=True)
     def _env(self, monkeypatch):
+        monkeypatch.setenv("TLDR_CHAT_IDS", "[]")
         for name in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"):
             monkeypatch.setenv(name, "")
 
     def test_disabled_when_empty(self):
         assert not Settings().tldr_enabled
 
-    def test_enabled(self, monkeypatch):
+    @pytest.mark.parametrize("chat_ids", ["[-100123, 5]", "[]"])
+    def test_requires_chat_ids(self, monkeypatch, chat_ids):
+        monkeypatch.setenv("TLDR_CHAT_IDS", chat_ids)
         for name in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"):
             monkeypatch.setenv(name, "value")
-        assert Settings().tldr_enabled
+        if chat_ids == "[]":
+            with pytest.raises(ValidationError, match="must be set together"):
+                Settings()
+        else:
+            assert Settings().tldr_enabled
 
     def test_partial_configuration_is_rejected(self, monkeypatch):
         monkeypatch.setenv("LLM_MODEL", "m")

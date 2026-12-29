@@ -128,13 +128,18 @@ Please use one of the following formats:
 def handlers() -> list[TypedBaseHandler]:
     return [
         # Non-blocking, otherwise the bot would not handle other updates while waiting for the LLM
-        CommandHandler("tldr", tldr_command_handler, filters=filters.UpdateType.MESSAGE, block=False),
+        CommandHandler(
+            "tldr",
+            tldr_command_handler,
+            filters=filters.Chat(settings.TLDR_CHAT_IDS) & filters.UpdateType.MESSAGE,
+            block=False,
+        ),
     ]
 
 
 def store_message_handler() -> TypedBaseHandler:
     return MessageHandler(
-        filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
+        filters.Chat(settings.TLDR_CHAT_IDS) & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
         store_message,
     )
 
